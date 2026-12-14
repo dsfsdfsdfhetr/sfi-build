@@ -2,19 +2,25 @@ name: Build SFI (sing-box for iOS)
 
 # Собирает SFI — iOS-клиент sing-box — из исходников SagerNet.
 # Запуск: вкладка Actions -> "Build SFI (sing-box for iOS)" -> Run workflow.
-# Результат: артефакт SFI-unsigned (.ipa / .tipa / .app.zip).
+# Результат: артефакт SFI-unsigned-<раннер> (.ipa / .tipa / .app.zip).
 # Опционально: jailbreak .deb (Sileo / dpkg).
 #
 # Ничего секретного в репозитории не нужно: оба исходника клонируются с GitHub.
 # Сборка НЕ подписана (CODE_SIGNING_ALLOWED=NO) — см. README про установку.
+#
+# При runner=any (по умолчанию) задача запускается сразу на всех стандартных
+# macOS-пулах GitHub (macos-26, macos-26-intel, macos-15, macos-15-intel).
+# Это обход дефицита macOS-раннеров GitHub (с ноября 2026 job'ы висят в очереди
+# ~15 минут и отменяются без выдачи машины): побеждает тот пул, где раньше
+# найдётся свободный раннер. На macos-15 скрипт сам переключает Xcode на 26.x.
 
 on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Метка macOS-раннера"
+        description: "Метка macOS-раннера или any (все 4 пула сразу)"
         required: false
-        default: macos-26
+        default: any
       singbox_ref:
         description: "Ветка/тег/коммит SagerNet/sing-box"
         required: false
@@ -41,13 +47,30 @@ concurrency:
 
 jobs:
   ipa:
-    name: Unsigned IPA
-    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
+    name: Unsigned IPA (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON((github.event.inputs.runner || 'any') == 'any' && '["macos-26","macos-26-intel","macos-15","macos-15-intel"]' || format('["{0}"]', github.event.inputs.runner)) }}
     steps:
       - name: Toolchain
         run: |
           sw_vers
+          xcode_ver="$(xcodebuild -version 2>/dev/null || true)"
+          case "$xcode_ver" in
+            *"Xcode 26"*) ;;
+            *)
+              for x in /Applications/Xcode_26.6.app /Applications/Xcode_26.5.app /Applications/Xcode_26.4.1.app /Applications/Xcode_26.4.app /Applications/Xcode_26.3.app; do
+                if [ -d "$x" ]; then
+                  echo "Selecting $x"
+                  sudo xcode-select -s "$x"
+                  break
+                fi
+              done
+              ;;
+          esac
           xcodebuild -version
           xcode-select -p
 
@@ -125,6 +148,7 @@ jobs:
           {
             echo "### SFI ${VERSION}"
             echo ""
+            echo "- Раннер: \`${{ matrix.runner }}\`"
             echo "- Bundle ID: \`${BUNDLE_ID}\`"
             echo "- Файлы: \`${NAME}.ipa\`, \`${NAME}.tipa\`, \`${NAME}.app.zip\`"
             echo "- Подпись: отсутствует (см. README)"
@@ -133,7 +157,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SFI-unsigned
+          name: SFI-unsigned-${{ matrix.runner }}
           path: |
             sing-box-for-apple/SFI-*-unsigned.ipa
             sing-box-for-apple/SFI-*-unsigned.tipa
@@ -144,7 +168,7 @@ jobs:
   deb:
     name: Jailbreak .deb
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_deb == 'true' }}
-    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
+    runs-on: ${{ github.event.inputs.runner == 'any' && 'macos-26' || github.event.inputs.runner || 'macos-26' }}
     timeout-minutes: 180
     steps:
       - name: Toolchain
