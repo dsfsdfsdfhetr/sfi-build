@@ -1,0 +1,205 @@
+name: Build SFI (sing-box for iOS)
+
+# Собирает SFI — iOS-клиент sing-box — из исходников SagerNet.
+# Запуск: вкладка Actions -> "Build SFI (sing-box for iOS)" -> Run workflow.
+# Результат: артефакт SFI-unsigned (.ipa / .tipa / .app.zip).
+# Опционально: jailbreak .deb (Sileo / dpkg).
+#
+# Ничего секретного в репозитории не нужно: оба исходника клонируются с GitHub.
+# Сборка НЕ подписана (CODE_SIGNING_ALLOWED=NO) — см. README про установку.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Метка macOS-раннера"
+        required: false
+        default: macos-26
+      singbox_ref:
+        description: "Ветка/тег/коммит SagerNet/sing-box"
+        required: false
+        default: testing
+      apple_ref:
+        description: "Ветка/тег/коммит SagerNet/sing-box-for-apple"
+        required: false
+        default: dev
+      build_deb:
+        description: "Собрать ещё и jailbreak .deb"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build-sfi.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sfi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Unsigned IPA
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
+    timeout-minutes: 180
+    steps:
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Checkout sing-box
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ github.event.inputs.singbox_ref || 'testing' }}
+          path: sing-box
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Checkout sing-box-for-apple
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box-for-apple
+          ref: ${{ github.event.inputs.apple_ref || 'dev' }}
+          path: sing-box-for-apple
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sing-box/go.mod
+          cache-dependency-path: sing-box/go.sum
+
+      - name: Build Libbox.xcframework
+        working-directory: sing-box
+        run: |
+          set -euo pipefail
+          go version
+          make lib_apple
+          test -d ../sing-box-for-apple/Frameworks/Libbox
+          find ../sing-box-for-apple/Frameworks/Libbox -maxdepth 2
+          du -sh ../sing-box-for-apple/Frameworks/Libbox
+
+      - name: Archive SFI (без подписи)
+        working-directory: sing-box-for-apple
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project sing-box.xcodeproj \
+            -scheme SFI \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/SFI.xcarchive \
+            -derivedDataPath build/SFI.dd \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          test -d build/SFI.xcarchive
+
+      - name: Package IPA
+        working-directory: sing-box-for-apple
+        run: |
+          set -euo pipefail
+          APP="$(find build/SFI.xcarchive/Products/Applications -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$APP"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          NAME="SFI-${VERSION}-unsigned"
+
+          rm -rf Payload
+          mkdir Payload
+          ditto "$APP" "Payload/$(basename "$APP")"
+          ditto -c -k --sequesterRsrc --keepParent Payload "${NAME}.ipa"
+          cp "${NAME}.ipa" "${NAME}.tipa"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "${NAME}.app.zip"
+          ls -lh "${NAME}".*
+
+          {
+            echo "### SFI ${VERSION}"
+            echo ""
+            echo "- Bundle ID: \`${BUNDLE_ID}\`"
+            echo "- Файлы: \`${NAME}.ipa\`, \`${NAME}.tipa\`, \`${NAME}.app.zip\`"
+            echo "- Подпись: отсутствует (см. README)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SFI-unsigned
+          path: |
+            sing-box-for-apple/SFI-*-unsigned.ipa
+            sing-box-for-apple/SFI-*-unsigned.tipa
+            sing-box-for-apple/SFI-*-unsigned.app.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  deb:
+    name: Jailbreak .deb
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_deb == 'true' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
+    timeout-minutes: 180
+    steps:
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Checkout sing-box
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ github.event.inputs.singbox_ref || 'testing' }}
+          path: sing-box
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Checkout sing-box-for-apple
+        uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box-for-apple
+          ref: ${{ github.event.inputs.apple_ref || 'dev' }}
+          path: sing-box-for-apple
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sing-box/go.mod
+          cache-dependency-path: sing-box/go.sum
+
+      - name: Build Libbox.xcframework
+        working-directory: sing-box
+        run: |
+          set -euo pipefail
+          go version
+          make lib_apple
+          test -d ../sing-box-for-apple/Frameworks/Libbox
+          find ../sing-box-for-apple/Frameworks/Libbox -maxdepth 2
+
+      - name: Install packaging tools
+        run: brew install ldid dpkg
+
+      - name: Build .deb
+        working-directory: sing-box-for-apple
+        run: |
+          set -euo pipefail
+          bash Jailbreak/package.sh
+          ls -lh build/jailbreak/*.deb
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SFI-jailbreak-deb
+          path: sing-box-for-apple/build/jailbreak/*.deb
+          if-no-files-found: error
+          retention-days: 14
